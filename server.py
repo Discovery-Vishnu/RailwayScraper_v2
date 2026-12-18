@@ -29,7 +29,7 @@ try:
 except Exception:
     pass
 
-from linkedinAutomation import HEADERS, extract_fields
+from linkedinAutomation import HEADERS, SPREADSHEET_ID, extract_fields, open_sheet
 
 CACHE_TTL_SEC = float(os.getenv("CACHE_TTL_SEC", str(48 * 3600)))  # 2 days max retention
 CLEANUP_INTERVAL_SEC = float(os.getenv("CLEANUP_INTERVAL_SEC", "3600"))  # Hourly TTL sweep
@@ -44,6 +44,9 @@ _STATS: Dict[str, int] = {"hits": 0, "misses": 0, "purged": 0}
 _HTTP_SESSION: Optional[aiohttp.ClientSession] = None
 _SCRAPE_SEM: Optional[asyncio.Semaphore] = None
 _CLEANUP_TASK: Optional[asyncio.Task] = None
+_SHEET_FLUSH_TASK: Optional[asyncio.Task] = None
+_SHEET_QUEUE: Optional[asyncio.Queue] = None
+_SHEET_FLUSH_INTERVAL_SEC = float(os.getenv("SHEET_FLUSH_INTERVAL_SEC", "30"))
 
 _libc = None
 if sys.platform.startswith("linux"):
@@ -195,6 +198,11 @@ async def _resolve_one_linkedin(linkedin_url: str) -> Dict[str, Any]:
         # Cache done hits & permanent not_found/login results for 48h; brief 10m cache on transient http_429/errors
         ttl = CACHE_TTL_SEC if (record["status"] == "done" or record["note"] == "not_found") else 600.0
         _CACHE[li_k] = (time.time() + ttl, record)
+        if record["status"] == "done" and _SHEET_QUEUE is not None and SPREADSHEET_ID:
+            try:
+                _SHEET_QUEUE.put_nowait((linkedin_url, record))
+            except Exception:
+                pass
         if not fut.done():
             fut.set_result(record)
         return dict(record)
@@ -205,6 +213,72 @@ async def _resolve_one_linkedin(linkedin_url: str) -> Dict[str, Any]:
         return err_rec
     finally:
         _IN_FLIGHT.pop(li_k, None)
+
+
+def _format_sheet_row(domain: str, li_url: str, record: Dict[str, Any]) -> List[Any]:
+    import json as _json
+    f = record.get("fields") or {}
+    fd = f.get("fetch_date") or {}
+    fetch_str = (
+        f"{fd.get('day','')}/{fd.get('month','')}/{fd.get('year','')} "
+        f"{fd.get('hours',''):02}:{fd.get('minutes',''):02}"
+        if fd else ""
+    )
+    def _j(v):
+        return _json.dumps(v, ensure_ascii=False) if v else ""
+
+    return [
+        domain, li_url, "closed", record.get("status", "done"),
+        f.get("name", ""), f.get("company_size", ""), f.get("lidb_reference_id", ""),
+        f.get("tagline", ""), f.get("followers", ""), f.get("employees_on_linkedin", ""),
+        f.get("industry", ""), f.get("headquarters", ""), f.get("country_code", ""),
+        f.get("founded_year", ""), f.get("website", ""), str(f.get("about", "") or "")[:49000],
+        f.get("organization_type", ""), f.get("type", ""), f.get("specialties", ""),
+        f.get("logo", ""), _j(f.get("locations")), _j(f.get("affiliated_pages")),
+        _j(f.get("job_posts")), f.get("funding_source_crunchbase_url", ""),
+        f.get("funding_investors", ""), f.get("funding_rounds_count", ""),
+        f.get("funding_last_round_type", ""), f.get("funding_last_round_date", ""),
+        f.get("funding_last_round_amount", ""), _j(f.get("funding_rounds")),
+        _j(f.get("similar_companies")), _j(f.get("employees")),
+        "", fetch_str, str(record.get("note", "") or "")[:200],
+    ]
+
+
+async def _periodic_sheet_flush_loop() -> None:
+    """Non-blocking background task that batches newly scraped LinkedIn rows into Google Sheets."""
+    ws = None
+    while True:
+        try:
+            await asyncio.sleep(_SHEET_FLUSH_INTERVAL_SEC)
+            if _SHEET_QUEUE is None or _SHEET_QUEUE.empty() or not SPREADSHEET_ID:
+                continue
+            batch_items = []
+            while not _SHEET_QUEUE.empty() and len(batch_items) < 100:
+                batch_items.append(_SHEET_QUEUE.get_nowait())
+            if not batch_items:
+                continue
+
+            rows_to_append = []
+            for li_url, rec in batch_items:
+                f = rec.get("fields") or {}
+                dom = str(f.get("website") or "").strip()
+                rows_to_append.append(_format_sheet_row(dom, li_url, rec))
+
+            def _append_sync():
+                nonlocal ws
+                if ws is None:
+                    ws = open_sheet()
+                ws.append_rows(rows_to_append, value_input_option="RAW")
+
+            try:
+                await asyncio.to_thread(_append_sync)
+            except Exception as e:
+                ws = None
+                print(f"[sheet_flush] warning: {e}", flush=True)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
 
 
 async def _periodic_cleanup_loop() -> None:
@@ -220,18 +294,22 @@ async def _periodic_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _CLEANUP_TASK
+    global _CLEANUP_TASK, _SHEET_FLUSH_TASK, _SHEET_QUEUE
+    _SHEET_QUEUE = asyncio.Queue(maxsize=2000)
     _CLEANUP_TASK = asyncio.create_task(_periodic_cleanup_loop())
+    _SHEET_FLUSH_TASK = asyncio.create_task(_periodic_sheet_flush_loop())
     try:
         yield
     finally:
-        if _CLEANUP_TASK is not None:
-            _CLEANUP_TASK.cancel()
-            try:
-                await _CLEANUP_TASK
-            except asyncio.CancelledError:
-                pass
-            _CLEANUP_TASK = None
+        for t in (_CLEANUP_TASK, _SHEET_FLUSH_TASK):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        _CLEANUP_TASK = None
+        _SHEET_FLUSH_TASK = None
         if _HTTP_SESSION is not None and not _HTTP_SESSION.closed:
             await _HTTP_SESSION.close()
 
